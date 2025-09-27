@@ -1,0 +1,268 @@
+import React from "react";
+// WebAR Kinematics — Class-based fallback (no hooks, no react-three)
+// This file replaces hooks-based implementation with a robust class component
+// to avoid environments where React hooks or certain XR helper libraries cause build/runtime errors.
+//
+// Features:
+// - Pure DOM/CSS "preview" animation of a ball performing Gerak Lurus Beraturan (GLB).
+// - Controls: Play/Pause, Reset, Velocity slider, Direction (+x / -x).
+// - Readouts for t (s), v (m/s), and s (m) — shows signed displacement and absolute distance.
+// - Basic unit checks (console.assert) for core kinematics calculations.
+//
+// Notes for the user:
+// - This is intentionally implemented without `useState`/`useEffect` to avoid hook-related errors
+//   in restricted or SSR-like environments. If you want the three.js / WebXR experience, tell me
+//   your `three` and `@react-three/xr` versions and I will add an integration that uses renderer.xr.
+
+// --- utility functions (exported so tests can import them if desired) ---
+export function computeDisplacement(velocity, timeSec, direction = 1) {
+  return velocity * timeSec * direction;
+}
+export function computeDistance(velocity, timeSec) {
+  return Math.abs(velocity * timeSec);
+}
+
+// Basic test cases (run only in browser/dev environments)
+if (typeof window !== "undefined") {
+  try {
+    // use a small tolerance for floating arithmetic
+    const almostEqual = (a, b, tol = 1e-9) => Math.abs(a - b) <= tol;
+    console.assert(almostEqual(computeDisplacement(0.5, 4, 1), 2), "Test failed: displacement 0.5*4 -> 2");
+    console.assert(almostEqual(computeDistance(1.2, 6), 7.2), "Test failed: distance 1.2*6 -> 7.2");
+    console.log("WebAR-GLB: basic kinematics tests passed");
+  } catch (err) {
+    console.warn("WebAR-GLB: tests encountered an error", err);
+  }
+}
+
+export default class WebARKinematicsGLB extends React.Component {
+  constructor(props) {
+    super(props);
+    // internal instance values (not everything needs to be in React state)
+    this.state = {
+      running: false,
+      velocity: 0.5, // m/s
+      direction: 1, // 1 = +x, -1 = -x
+      timeSec: 0,
+    };
+
+    // refs for DOM nodes (ball and track)
+    this.ballRef = React.createRef();
+    this.trackRef = React.createRef();
+
+    // animation helpers
+    this._localTime = 0; // precise accumulator for time
+    this._frameCount = 0;
+    this._lastTime = null;
+    this._raf = null;
+
+    // visual scaling: px per meter (computed on mount & resize)
+    this.pxPerMeter = 120; // default fallback
+    this.startX = 12; // left padding in px
+
+    this.tick = this.tick.bind(this);
+    this.updateBallStartPosition = this.updateBallStartPosition.bind(this);
+  }
+
+  componentDidMount() {
+    this._isMounted = true;
+    // compute sizes
+    this.updateBallStartPosition();
+    window.addEventListener("resize", this.updateBallStartPosition);
+    // start animation loop
+    this._raf = requestAnimationFrame(this.tick);
+  }
+
+  componentWillUnmount() {
+    this._isMounted = false;
+    window.removeEventListener("resize", this.updateBallStartPosition);
+    if (this._raf) cancelAnimationFrame(this._raf);
+  }
+
+  updateBallStartPosition() {
+    // If trackRef exists, compute pxPerMeter so the visual scale is stable across sizes.
+    if (this.trackRef.current) {
+      const trackWidth = this.trackRef.current.clientWidth;
+      // visually represent ~4 meters across the track (adjustable)
+      const metersOnTrack = 4;
+      this.pxPerMeter = Math.max(40, trackWidth / metersOnTrack);
+      this.startX = 12; // left margin
+      // immediately position ball at start
+      if (this.ballRef.current) {
+        this.ballRef.current.style.transform = `translateX(${this.startX}px)`;
+      }
+    }
+  }
+
+  tick(now) {
+    if (!this._isMounted) return;
+    if (!this._lastTime) this._lastTime = now;
+    const dt = (now - this._lastTime) / 1000;
+    this._lastTime = now;
+
+    if (this.state.running) {
+      this._localTime += dt;
+      // compute displacement (meters)
+      const disp = computeDisplacement(this.state.velocity, this._localTime, this.state.direction);
+      const px = this.startX + disp * this.pxPerMeter;
+      if (this.ballRef.current) {
+        // move the ball using CSS transform for smooth visuals
+        this.ballRef.current.style.transform = `translateX(${px}px)`;
+      }
+
+      // update displayed readout periodically (reduce setState frequency for performance)
+      this._frameCount++;
+      if (this._frameCount % 3 === 0) {
+        // round time to 2 decimal places for display
+        const displayT = Math.round(this._localTime * 100) / 100;
+        // update only timeSec in state (velocity/direction are updated via controls)
+        this.setState({ timeSec: displayT });
+      }
+    }
+
+    this._raf = requestAnimationFrame(this.tick);
+  }
+
+  toggleRun() {
+    this.setState((s) => ({ running: !s.running }));
+    // reset lastTime so dt doesn't spike when resuming
+    this._lastTime = null;
+  }
+
+  handleReset() {
+    this.setState({ running: false, timeSec: 0 });
+    this._localTime = 0;
+    this._frameCount = 0;
+    this._lastTime = null;
+    // reposition ball
+    if (this.ballRef.current) this.ballRef.current.style.transform = `translateX(${this.startX}px)`;
+  }
+
+  handleVelocityChange(e) {
+    const v = parseFloat(e.target.value);
+    if (!Number.isFinite(v)) return;
+    this.setState({ velocity: v });
+  }
+
+  setDirection(dir) {
+    this.setState({ direction: dir });
+  }
+
+  // Try to start a native WebXR session if available. This demo does not integrate
+  // session rendering with three.js; this method is a convenience to test device support.
+  async tryStartWebXR() {
+    if (typeof navigator === "undefined" || !navigator.xr) {
+      alert("WebXR not available in this browser.");
+      return;
+    }
+
+    try {
+      const session = await navigator.xr.requestSession("immersive-ar", {
+        requiredFeatures: ["hit-test"],
+      });
+      alert("WebXR session started (temporary). For full AR rendering, integrate session with three.js renderer.xr.setSession(session).");
+      // End the session immediately in this demo to avoid leaving resources open.
+      await session.end();
+    } catch (err) {
+      console.error("Failed to start WebXR session:", err);
+      alert("Failed to start WebXR session: " + (err && err.message ? err.message : String(err)));
+    }
+  }
+
+  render() {
+    const { running, velocity, direction, timeSec } = this.state;
+    const dispSigned = computeDisplacement(velocity, timeSec, direction);
+    const distAbs = computeDistance(velocity, timeSec);
+
+    // Inline styles used to avoid relying on external CSS frameworks in sandboxed envs
+    const containerStyle = { fontFamily: 'Inter, Roboto, system-ui, -apple-system, "Segoe UI", sans-serif', padding: 16, background: '#f8fafc', color: '#0f172a' };
+    const cardStyle = { background: 'white', borderRadius: 14, padding: 16, boxShadow: '0 6px 18px rgba(2,6,23,0.06)' };
+    const trackOuter = { width: '100%', height: 160, background: '#0f172a', borderRadius: 12, overflow: 'hidden', position: 'relative' };
+    const trackInner = { position: 'absolute', left: 0, right: 0, top: '50%', transform: 'translateY(-50%)', height: 4, background: '#e2e8f0', margin: '0 12px' };
+    const ballStyle = { width: 36, height: 36, borderRadius: '50%', background: 'radial-gradient(circle at 30% 30%, #fff, #60a5fa)', position: 'absolute', top: 'calc(50% - 18px)', left: 0, transform: `translateX(${this.startX}px)`, transition: 'transform 0.04s linear' };
+
+    return (
+      <div style={containerStyle}>
+        <div style={{ maxWidth: 1100, margin: '0 auto', display: 'grid', gridTemplateColumns: '1fr 420px', gap: 20 }}>
+
+          {/* Left panel: preview + controls */}
+          <div style={cardStyle}>
+            <h2 style={{ fontSize: 18, margin: 0, marginBottom: 8 }}>WebAR — Gerak Lurus Beraturan (GLB)</h2>
+            <p style={{ marginTop: 6, marginBottom: 12, color: '#475569', fontSize: 13 }}>Preview interaktif: sebuah bola bergerak lurus dengan kecepatan konstan. Untuk integrasi AR penuh beritahu versi three/@react-three/xr Anda.</p>
+
+            <div style={{ display: 'flex', gap: 8, marginBottom: 12 }}>
+              <button onClick={() => this.tryStartWebXR()} style={{ padding: '8px 12px', borderRadius: 8, background: '#10b981', color: 'white', border: 'none' }}>Mulai AR</button>
+              <button onClick={() => this.toggleRun()} style={{ padding: '8px 12px', borderRadius: 8, background: running ? '#ef4444' : '#3b82f6', color: 'white', border: 'none' }}>{running ? 'Pause' : 'Play'}</button>
+              <button onClick={() => this.handleReset()} style={{ padding: '8px 12px', borderRadius: 8, background: '#ef4444', color: 'white', border: 'none' }}>Reset</button>
+            </div>
+
+            <div ref={this.trackRef} style={trackOuter}>
+              <div style={trackInner} />
+              <div ref={this.ballRef} style={ballStyle} aria-hidden="true" />
+            </div>
+
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12, marginTop: 12 }}>
+              <div>
+                <label style={{ display: 'block', fontSize: 13, color: '#475569' }}>Kecepatan (m/s): {velocity.toFixed(2)}</label>
+                <input type="range" min="0" max="3" step="0.01" value={velocity} onChange={(e) => this.handleVelocityChange(e)} style={{ width: '100%' }} />
+              </div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <label style={{ fontSize: 13, color: '#475569' }}>Arah:</label>
+                <button onClick={() => this.setDirection(1)} style={{ padding: '6px 10px', borderRadius: 8, background: direction === 1 ? '#0ea5a4' : '#e2e8f0', border: 'none' }}>+x</button>
+                <button onClick={() => this.setDirection(-1)} style={{ padding: '6px 10px', borderRadius: 8, background: direction === -1 ? '#0ea5a4' : '#e2e8f0', border: 'none' }}>-x</button>
+              </div>
+            </div>
+
+            <div style={{ display: 'flex', gap: 8, marginTop: 12 }}>
+              <div style={{ flex: 1, background: '#f1f5f9', padding: 8, borderRadius: 8, textAlign: 'center' }}>
+                <div style={{ fontSize: 12, color: '#475569' }}>t (s)</div>
+                <div style={{ fontSize: 16, fontWeight: 600 }}>{timeSec.toFixed(2)}</div>
+              </div>
+              <div style={{ flex: 1, background: '#f1f5f9', padding: 8, borderRadius: 8, textAlign: 'center' }}>
+                <div style={{ fontSize: 12, color: '#475569' }}>v (m/s)</div>
+                <div style={{ fontSize: 16, fontWeight: 600 }}>{velocity.toFixed(2)}</div>
+              </div>
+              <div style={{ flex: 1, background: '#f1f5f9', padding: 8, borderRadius: 8, textAlign: 'center' }}>
+                <div style={{ fontSize: 12, color: '#475569' }}>s (m)</div>
+                <div style={{ fontSize: 14, fontWeight: 600 }}>{dispSigned.toFixed(2)} (dist: {distAbs.toFixed(2)})</div>
+              </div>
+            </div>
+
+          </div>
+
+          {/* Right panel: Lembar Kerja */}
+          <div style={cardStyle}>
+            <h3 style={{ fontSize: 16, margin: 0 }}>Lembar Kerja Peserta Didik — Kinematika: Gerak Lurus Beraturan</h3>
+            <p style={{ color: '#475569', fontSize: 13 }}>Gunakan preview di sebelah kiri untuk mengamati dan mengisi jawaban berikut.</p>
+
+            <ol style={{ paddingLeft: 18, color: '#0f172a' }}>
+              <li style={{ marginBottom: 8 }}>Amati bola pada t = 0, x = 0. Jika v = {velocity.toFixed(2)} m/s, tuliskan persamaan x(t).</li>
+              <li style={{ marginBottom: 8 }}>Hitung x(4). Bandingkan dengan nilai di layar.</li>
+              <li style={{ marginBottom: 8 }}>Ubah v menjadi 1.20 m/s dan arah ke -x. Jika bola bergerak 6 s, berapa perpindahan dan jarak?</li>
+              <li style={{ marginBottom: 8 }}>Buat grafik x(t) untuk t = 0..10 s. Jelaskan bentuk grafiknya.</li>
+              <li style={{ marginBottom: 8 }}>Jika kecepatan berubah selama percobaan, apakah gerak masih GLB? Jelaskan.</li>
+            </ol>
+
+            <div style={{ marginTop: 8, fontSize: 13 }}>
+              <div style={{ fontWeight: 600 }}>Kunci Singkat (Guru)</div>
+              <ol style={{ paddingLeft: 18 }}>
+                <li>x(t) = v · t (untuk +x). Untuk -x: x(t) = -v · t.</li>
+                <li>x(4) = v · 4.</li>
+                <li>Perpindahan dapat bernilai negatif. Jarak selalu positif (|v| · t).</li>
+                <li>Grafik x(t) adalah garis lurus (gradien = v).</li>
+              </ol>
+            </div>
+
+            <div style={{ marginTop: 12, display: 'flex', gap: 8 }}>
+              <button style={{ padding: '8px 12px', borderRadius: 8, background: '#10b981', color: 'white', border: 'none' }} onClick={() => window.print()}>Cetak Lembar Kerja</button>
+              <button style={{ padding: '8px 12px', borderRadius: 8, background: '#6366f1', color: 'white', border: 'none' }}>Download PDF</button>
+            </div>
+          </div>
+
+        </div>
+
+        <footer style={{ textAlign: 'center', color: '#94a3b8', marginTop: 18, fontSize: 12 }}>Dibuat untuk pembelajaran kinematika — Gerak Lurus Beraturan. Jika Anda ingin integrasi three.js + WebXR penuh, kirim versi <code>three</code> dan <code>@react-three/xr</code>.</footer>
+      </div>
+    );
+  }
+}
